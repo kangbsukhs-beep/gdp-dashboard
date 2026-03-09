@@ -6,58 +6,108 @@ from pathlib import Path
 # Set the title and favicon that appear in the Browser's tab bar.
 st.set_page_config(
     page_title='GDP dashboard',
-    page_icon=':earth_americas:', # This is an emoji shortcode. Could be a URL too.
+    page_icon=':earth_americas:',
 )
+
+# -----------------------------------------------------------------------------
+# Data source configuration
+
+def _snowflake_available():
+    """Check if Snowflake credentials are configured in st.secrets."""
+    try:
+        return "snowflake" in st.secrets
+    except Exception:
+        return False
+
+USE_SNOWFLAKE = _snowflake_available()
 
 # -----------------------------------------------------------------------------
 # Declare some useful functions.
 
-@st.cache_data
+@st.cache_data(ttl='1h' if _snowflake_available() else None)
 def get_gdp_data():
-    """Grab GDP data from a CSV file.
+    """Load GDP data from Snowflake if configured, otherwise fall back to CSV.
 
-    This uses caching to avoid having to read the file every time. If we were
-    reading from an HTTP endpoint instead of a file, it's a good idea to set
-    a maximum age to the cache with the TTL argument: @st.cache_data(ttl='1d')
+    When connected to Snowflake the cache refreshes every hour (ttl='1h'),
+    so the dashboard always shows near-real-time data without manual reloads.
     """
 
-    # Instead of a CSV on disk, you could read from an HTTP endpoint here too.
-    DATA_FILENAME = Path(__file__).parent/'data/gdp_data.csv'
+    if USE_SNOWFLAKE:
+        return _load_from_snowflake()
+    return _load_from_csv()
+
+
+def _load_from_snowflake():
+    """Query GDP data directly from Snowflake."""
+    import snowflake.connector
+
+    sf = st.secrets["snowflake"]
+    conn = snowflake.connector.connect(
+        user=sf["user"],
+        password=sf["password"],
+        account=sf["account"],
+        warehouse=sf.get("warehouse", "COMPUTE_WH"),
+        database=sf.get("database", "GDP_DB"),
+        schema=sf.get("schema", "PUBLIC"),
+    )
+
+    query = sf.get(
+        "query",
+        "SELECT COUNTRY_CODE, YEAR, GDP FROM GDP_DATA ORDER BY COUNTRY_CODE, YEAR",
+    )
+    gdp_df = pd.read_sql(query, conn)
+    conn.close()
+
+    # Normalize column names (Snowflake returns uppercase by default)
+    gdp_df.columns = [c.title().replace('_', ' ') if c.upper() == 'COUNTRY_CODE'
+                       else c.upper() for c in gdp_df.columns]
+    col_map = {c: 'Country Code' for c in gdp_df.columns if 'COUNTRY' in c.upper()}
+    col_map.update({c: 'Year' for c in gdp_df.columns if c.upper() == 'YEAR'})
+    col_map.update({c: 'GDP' for c in gdp_df.columns if c.upper() == 'GDP'})
+    gdp_df = gdp_df.rename(columns=col_map)
+
+    gdp_df['Year'] = pd.to_numeric(gdp_df['Year'])
+    gdp_df['GDP'] = pd.to_numeric(gdp_df['GDP'], errors='coerce')
+
+    return gdp_df
+
+
+def _load_from_csv():
+    """Load GDP data from the local CSV file (original behavior)."""
+    DATA_FILENAME = Path(__file__).parent / 'data/gdp_data.csv'
     raw_gdp_df = pd.read_csv(DATA_FILENAME)
 
     MIN_YEAR = 1960
     MAX_YEAR = 2022
 
-    # The data above has columns like:
-    # - Country Name
-    # - Country Code
-    # - [Stuff I don't care about]
-    # - GDP for 1960
-    # - GDP for 1961
-    # - GDP for 1962
-    # - ...
-    # - GDP for 2022
-    #
-    # ...but I want this instead:
-    # - Country Name
-    # - Country Code
-    # - Year
-    # - GDP
-    #
-    # So let's pivot all those year-columns into two: Year and GDP
     gdp_df = raw_gdp_df.melt(
         ['Country Code'],
         [str(x) for x in range(MIN_YEAR, MAX_YEAR + 1)],
         'Year',
         'GDP',
     )
-
-    # Convert years from string to integers
     gdp_df['Year'] = pd.to_numeric(gdp_df['Year'])
 
     return gdp_df
 
 gdp_df = get_gdp_data()
+
+# -----------------------------------------------------------------------------
+# Sidebar: data source status & manual refresh
+
+with st.sidebar:
+    if USE_SNOWFLAKE:
+        st.success("Snowflake Connected")
+        st.caption("Data auto-refreshes every hour.")
+        if st.button("Refresh now"):
+            st.cache_data.clear()
+            st.rerun()
+    else:
+        st.info("Using local CSV")
+        st.caption(
+            "To enable Snowflake, add credentials to "
+            "`.streamlit/secrets.toml`."
+        )
 
 # -----------------------------------------------------------------------------
 # Draw the actual page
